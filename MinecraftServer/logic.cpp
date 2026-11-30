@@ -213,6 +213,9 @@ void ProcessInput(const InputMsg& msg)
         return;
     }
 
+    if (g_sessions[msg.id].closing.load())
+        return;
+
     // 3) 패킷 : 종류 · 크기 · 세션 상태가 모두 맞을 때만 넘긴다
     PacketHeader header;
     memcpy(&header, msg.packet, sizeof(header));
@@ -278,6 +281,8 @@ void HandleHello(int id, const char* packet)
 
     // 3) 입장 데이터 예약 -> 게임 중으로 표시
     QueueJoinData(id);
+    if (g_sessions[id].closing.load())
+        return;
     player.in_game = true;
 
     // 4) 다른 접속자에게 새 플레이어 알림
