@@ -7,9 +7,19 @@
 
 #include "server.h"
 #include <chrono>
+#include <cmath>
 #include <map>
 #include <string>
 #include <tuple>
+
+
+// ---------------------------------------------------------------------------
+// 월드 범위 : 클라이언트 world.h(WORLD_MAX = 20) · voxel_data.h(ChunkWidth 16, ChunkHeight 128)와 같다
+// ---------------------------------------------------------------------------
+// 청크 -19 ~ 19 -> 블록 x, z는 -304 ~ 319, 높이 y는 0 ~ 127
+constexpr int WORLD_MIN_XZ = -19 * 16;  // -304
+constexpr int WORLD_MAX_XZ = 20 * 16;   // 320 (블록 좌표는 포함하지 않는다)
+constexpr int WORLD_HEIGHT = 128;
 
 
 // ---------------------------------------------------------------------------
@@ -297,6 +307,43 @@ void HandleHello(int id, const char* packet)
 
 
 // ---------------------------------------------------------------------------
+// HandleMove : CS_MOVE_PLAYER 처리
+// ---------------------------------------------------------------------------
+// 위치는 클라이언트가 계산한 값을 그대로 쓴다. 이동 · 충돌을 다시 판정하지 않는다.
+// 값이 유효한 숫자인지(NaN · 무한대 아님), 월드 범위 안인지, pitch가 -89 ~ 89인지만 확인해 깨진 값을 거르고
+// players[id].state에 저장, has_moved = true. 바로 중계하지 않는다.
+// 저장한 상태는 틱마다 BroadcastSnapshot()이 보내고, 나중에 들어오는 사람의 입장 데이터(QueueJoinData)와 재접속 저장 위치에도 쓴다.
+// block_kind(0 ~ 8) · flags(0 ~ 2)도 거른다. 클라이언트는 범위 밖 값이 든 스냅샷을 받으면 연결을 끊기 때문이다.
+// y는 맨 위 칸에 서거나 F1(god mode)로 날아도 걸리지 않게 높이의 2배까지 받는다.
+// 거른 값은 로그 없이 버린다 (월드 밖으로 떨어지면 50ms마다 오므로).
+void HandleMove(int id, const char* packet)
+{
+    CS_MOVE_PLAYER_PACKET move;
+    memcpy(&move, packet, sizeof(move));
+    const PlayerState& s = move.state;
+
+    // 1) 유효한 숫자인지
+    if (!std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.z) ||
+        !std::isfinite(s.yaw) || !std::isfinite(s.pitch))
+        return;
+
+    // 2) 월드 범위 안인지
+    if (s.x < WORLD_MIN_XZ || s.x > WORLD_MAX_XZ ||
+        s.z < WORLD_MIN_XZ || s.z > WORLD_MAX_XZ ||
+        s.y < 0.0f || s.y > WORLD_HEIGHT * 2)
+        return;
+
+    // 3) 시선 · 든 블록 · 이동 모드 범위
+    if (s.pitch < -89.0f || s.pitch > 89.0f || s.block_kind > 8 || s.flags > 2)
+        return;
+
+    // 4) 저장만 한다. 다른 접속자에게는 BroadcastSnapshot()이 보낸다
+    players[id].state = s;
+    players[id].has_moved = true;
+}
+
+
+// ---------------------------------------------------------------------------
 // HandleLeave : Recv 스레드가 넣은 퇴장 입력 처리
 // ---------------------------------------------------------------------------
 // players[id].in_game이면 마지막 위치를 그 IP의 저장 위치로 기록한 뒤 지우고(in_game = false),
@@ -339,20 +386,6 @@ void HandleLeave(int id)
 // 아래는 아직 구현하지 않은 함수다. 빌드가 되도록 빈 본문만 두었다.
 // 설명은 설계서의 서버 함수 표를 따른다. 구현할 때 (void) 줄과 TODO를 지운다.
 // ===========================================================================
-
-// ---------------------------------------------------------------------------
-// HandleMove : CS_MOVE_PLAYER 처리
-// ---------------------------------------------------------------------------
-// 위치는 클라이언트가 계산한 값을 그대로 쓴다. 이동 · 충돌을 다시 판정하지 않는다.
-// 값이 유효한 숫자인지(NaN · 무한대 아님), 월드 범위 안인지, pitch가 -89 ~ 89인지만 확인해 깨진 값을 거르고
-// players[id].state에 저장, has_moved = true. 바로 중계하지 않는다.
-// 저장한 상태는 틱마다 BroadcastSnapshot()이 보내고, 나중에 들어오는 사람의 입장 데이터(QueueJoinData)와 재접속 저장 위치에도 쓴다.
-void HandleMove(int id, const char* packet)
-{
-    // TODO: 구현
-    (void)id;
-    (void)packet;
-}
 
 // ---------------------------------------------------------------------------
 // HandleBlockChange : CS_BLOCK_CHANGE 처리
