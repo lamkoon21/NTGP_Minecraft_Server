@@ -382,6 +382,39 @@ void HandleLeave(int id)
 }
 
 
+// ---------------------------------------------------------------------------
+// BroadcastSnapshot : 이번 틱의 플레이어 상태를 모두에게 예약한다 (매 틱)
+// ---------------------------------------------------------------------------
+// 게임 중인 플레이어마다, 자신을 뺀 다른 플레이어의 상태를
+// SC_SNAPSHOT 하나(틱 번호 + 상태 묶음)로 만들어 QueuePacket()으로 예약한다.
+// 아무도 움직이지 않아도 보내서, 클라이언트가 서버가 살아 있음을 알고 틱 번호로 보간할 수 있게 한다.
+// SC_SNAPSHOT은 길이가 바뀌는 패킷이라 header.size = SNAPSHOT_BASE_SIZE + count * sizeof(SnapshotEntry)로 맞춰서 넣는다.
+// 위치를 아직 모르는 플레이어(has_moved = false)는 담지 않는다. (0, 0, 0)으로 보간되지 않게 하기 위해서다.
+void BroadcastSnapshot(uint32_t tick)
+{
+    for (int to = 0; to < MAX_PLAYERS; ++to) {
+        if (!players[to].in_game)
+            continue;
+
+        // 1) 받는 사람을 뺀 다른 플레이어의 상태 묶기 (최대 MAX_PLAYERS - 1명)
+        SC_SNAPSHOT_PACKET snapshot;
+        snapshot.tick = tick;
+        for (int i = 0; i < MAX_PLAYERS; ++i) {
+            if (i == to || !players[i].in_game || !players[i].has_moved)
+                continue;
+
+            SnapshotEntry& entry = snapshot.players[snapshot.count++];
+            entry.id = static_cast<uint8_t>(i);
+            entry.state = players[i].state;
+        }
+
+        // 2) 담은 수만큼 크기를 맞춰 예약 : QueuePacket()은 header.size만큼만 붙인다
+        snapshot.header.size = static_cast<uint16_t>(SNAPSHOT_BASE_SIZE + snapshot.count * sizeof(SnapshotEntry));
+        QueuePacket(to, &snapshot);
+    }
+}
+
+
 // ===========================================================================
 // 아래는 아직 구현하지 않은 함수다. 빌드가 되도록 빈 본문만 두었다.
 // 설명은 설계서의 서버 함수 표를 따른다. 구현할 때 (void) 줄과 TODO를 지운다.
@@ -399,17 +432,4 @@ void HandleBlockChange(int id, const char* packet)
     // TODO: 구현
     (void)id;
     (void)packet;
-}
-
-// ---------------------------------------------------------------------------
-// BroadcastSnapshot : 이번 틱의 플레이어 상태를 모두에게 예약한다 (매 틱)
-// ---------------------------------------------------------------------------
-// 게임 중인 플레이어마다, 자신을 뺀 다른 플레이어의 상태를
-// SC_SNAPSHOT 하나(틱 번호 + 상태 묶음)로 만들어 QueuePacket()으로 예약한다.
-// 아무도 움직이지 않아도 보내서, 클라이언트가 서버가 살아 있음을 알고 틱 번호로 보간할 수 있게 한다.
-// SC_SNAPSHOT은 길이가 바뀌는 패킷이라 header.size = SNAPSHOT_BASE_SIZE + count * sizeof(SnapshotEntry)로 맞춰서 넣는다.
-void BroadcastSnapshot(uint32_t tick)
-{
-    // TODO: 구현
-    (void)tick;
 }
