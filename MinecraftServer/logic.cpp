@@ -7,9 +7,19 @@
 
 #include "server.h"
 #include <chrono>
+#include <cmath>
 #include <map>
 #include <string>
 #include <tuple>
+
+
+// ---------------------------------------------------------------------------
+// 월드 범위 : 클라이언트 world.h(WORLD_MAX = 20) · voxel_data.h(ChunkWidth 16, ChunkHeight 128)와 같다
+// ---------------------------------------------------------------------------
+// 청크 -19 ~ 19 -> 블록 x, z는 -304 ~ 319, 높이 y는 0 ~ 127
+constexpr int WORLD_MIN_XZ = -19 * 16;  // -304
+constexpr int WORLD_MAX_XZ = 20 * 16;   // 320 (블록 좌표는 포함하지 않는다)
+constexpr int WORLD_HEIGHT = 128;
 
 
 // ---------------------------------------------------------------------------
@@ -301,11 +311,6 @@ void HandleHello(int id, const char* packet)
 }
 
 
-// ===========================================================================
-// 아래는 아직 구현하지 않은 함수다. 빌드가 되도록 빈 본문만 두었다.
-// 설명은 설계서의 서버 함수 표를 따른다. 구현할 때 (void) 줄과 TODO를 지운다.
-// ===========================================================================
-
 // ---------------------------------------------------------------------------
 // HandleMove : CS_MOVE_PLAYER 처리
 // ---------------------------------------------------------------------------
@@ -313,12 +318,112 @@ void HandleHello(int id, const char* packet)
 // 값이 유효한 숫자인지(NaN · 무한대 아님), 월드 범위 안인지, pitch가 -89 ~ 89인지만 확인해 깨진 값을 거르고
 // players[id].state에 저장, has_moved = true. 바로 중계하지 않는다.
 // 저장한 상태는 틱마다 BroadcastSnapshot()이 보내고, 나중에 들어오는 사람의 입장 데이터(QueueJoinData)와 재접속 저장 위치에도 쓴다.
+// block_kind(0 ~ 8) · flags(0 ~ 2)도 거른다. 클라이언트는 범위 밖 값이 든 스냅샷을 받으면 연결을 끊기 때문이다.
+// y는 맨 위 칸에 서거나 F1(god mode)로 날아도 걸리지 않게 높이의 2배까지 받는다.
+// 거른 값은 로그 없이 버린다 (월드 밖으로 떨어지면 50ms마다 오므로).
 void HandleMove(int id, const char* packet)
 {
-    // TODO: 구현
-    (void)id;
-    (void)packet;
+    CS_MOVE_PLAYER_PACKET move;
+    memcpy(&move, packet, sizeof(move));
+    const PlayerState& s = move.state;
+
+    // 1) 유효한 숫자인지
+    if (!std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.z) ||
+        !std::isfinite(s.yaw) || !std::isfinite(s.pitch))
+        return;
+
+    // 2) 월드 범위 안인지
+    if (s.x < WORLD_MIN_XZ || s.x > WORLD_MAX_XZ ||
+        s.z < WORLD_MIN_XZ || s.z > WORLD_MAX_XZ ||
+        s.y < 0.0f || s.y > WORLD_HEIGHT * 2)
+        return;
+
+    // 3) 시선 · 든 블록 · 이동 모드 범위
+    if (s.pitch < -89.0f || s.pitch > 89.0f || s.block_kind > 8 || s.flags > 2)
+        return;
+
+    // 4) 저장만 한다. 다른 접속자에게는 BroadcastSnapshot()이 보낸다
+    players[id].state = s;
+    players[id].has_moved = true;
 }
+
+
+// ---------------------------------------------------------------------------
+// HandleLeave : Recv 스레드가 넣은 퇴장 입력 처리
+// ---------------------------------------------------------------------------
+// players[id].in_game이면 마지막 위치를 그 IP의 저장 위치로 기록한 뒤 지우고(in_game = false),
+// 남은 접속자에게 SC_REMOVE_PLAYER를 예약한다. 저장 위치는 메모리에만 있어 서버를 끄면 사라진다.
+// 아직 입장 전이었다면 알리지 않는다.
+// g_sessionCS 안에서 세션을 CLOSING으로 바꾼다. 소켓을 닫고 슬롯을 비우는 일은 CleanupClients()가 한다.
+// 위치를 한 번도 모르는 플레이어(has_moved = false)는 (0, 0, 0)을 저장하지 않도록 기록을 건너뛴다.
+void HandleLeave(int id)
+{
+    // 1) IP 복사 · CLOSING으로 : 잠금 안에서는 복사와 상태 바꾸기만
+    char ip[INET_ADDRSTRLEN];
+    EnterCriticalSection(&g_sessionCS);
+    memcpy(ip, g_sessions[id].ip, sizeof(ip));
+    g_sessions[id].state = SessionState::CLOSING;
+    LeaveCriticalSection(&g_sessionCS);
+
+    // 2) 입장 전이었다면 알리지 않는다
+    Player& player = players[id];
+    if (!player.in_game) {
+        Log("[퇴장] id %d : 입장 전", id);
+        return;
+    }
+
+    // 3) 마지막 위치를 그 IP의 저장 위치로 기록 -> 지우기
+    const bool saved = player.has_moved;
+    if (saved)
+        savedPositions[ip] = SavedPosition{ player.state.x, player.state.y, player.state.z };
+    player = Player{};   // in_game = false
+
+    // 4) 남은 접속자에게 퇴장 알림 (당사자는 CLOSING이라 어차피 빠진다)
+    SC_REMOVE_PLAYER_PACKET remove;
+    remove.id = static_cast<uint8_t>(id);
+    QueueToAll(&remove, id);
+
+    Log("[퇴장] id %d%s", id, saved ? " : 위치 저장" : "");
+}
+
+
+// ---------------------------------------------------------------------------
+// BroadcastSnapshot : 이번 틱의 플레이어 상태를 모두에게 예약한다 (매 틱)
+// ---------------------------------------------------------------------------
+// 게임 중인 플레이어마다, 자신을 뺀 다른 플레이어의 상태를
+// SC_SNAPSHOT 하나(틱 번호 + 상태 묶음)로 만들어 QueuePacket()으로 예약한다.
+// 아무도 움직이지 않아도 보내서, 클라이언트가 서버가 살아 있음을 알고 틱 번호로 보간할 수 있게 한다.
+// SC_SNAPSHOT은 길이가 바뀌는 패킷이라 header.size = SNAPSHOT_BASE_SIZE + count * sizeof(SnapshotEntry)로 맞춰서 넣는다.
+// 위치를 아직 모르는 플레이어(has_moved = false)는 담지 않는다. (0, 0, 0)으로 보간되지 않게 하기 위해서다.
+void BroadcastSnapshot(uint32_t tick)
+{
+    for (int to = 0; to < MAX_PLAYERS; ++to) {
+        if (!players[to].in_game)
+            continue;
+
+        // 1) 받는 사람을 뺀 다른 플레이어의 상태 묶기 (최대 MAX_PLAYERS - 1명)
+        SC_SNAPSHOT_PACKET snapshot;
+        snapshot.tick = tick;
+        for (int i = 0; i < MAX_PLAYERS; ++i) {
+            if (i == to || !players[i].in_game || !players[i].has_moved)
+                continue;
+
+            SnapshotEntry& entry = snapshot.players[snapshot.count++];
+            entry.id = static_cast<uint8_t>(i);
+            entry.state = players[i].state;
+        }
+
+        // 2) 담은 수만큼 크기를 맞춰 예약 : QueuePacket()은 header.size만큼만 붙인다
+        snapshot.header.size = static_cast<uint16_t>(SNAPSHOT_BASE_SIZE + snapshot.count * sizeof(SnapshotEntry));
+        QueuePacket(to, &snapshot);
+    }
+}
+
+
+// ===========================================================================
+// 아래는 아직 구현하지 않은 함수다. 빌드가 되도록 빈 본문만 두었다.
+// 설명은 설계서의 서버 함수 표를 따른다. 구현할 때 (void) 줄과 TODO를 지운다.
+// ===========================================================================
 
 // ---------------------------------------------------------------------------
 // HandleBlockChange : CS_BLOCK_CHANGE 처리
@@ -332,30 +437,4 @@ void HandleBlockChange(int id, const char* packet)
     // TODO: 구현
     (void)id;
     (void)packet;
-}
-
-// ---------------------------------------------------------------------------
-// HandleLeave : Recv 스레드가 넣은 퇴장 입력 처리
-// ---------------------------------------------------------------------------
-// players[id].in_game이면 마지막 위치를 그 IP의 저장 위치로 기록한 뒤 지우고(in_game = false),
-// 남은 접속자에게 SC_REMOVE_PLAYER를 예약한다. 저장 위치는 메모리에만 있어 서버를 끄면 사라진다.
-// 아직 입장 전이었다면 알리지 않는다.
-// g_sessionCS 안에서 세션을 CLOSING으로 바꾼다. 소켓을 닫고 슬롯을 비우는 일은 CleanupClients()가 한다.
-void HandleLeave(int id)
-{
-    // TODO: 구현
-    (void)id;
-}
-
-// ---------------------------------------------------------------------------
-// BroadcastSnapshot : 이번 틱의 플레이어 상태를 모두에게 예약한다 (매 틱)
-// ---------------------------------------------------------------------------
-// 게임 중인 플레이어마다, 자신을 뺀 다른 플레이어의 상태를
-// SC_SNAPSHOT 하나(틱 번호 + 상태 묶음)로 만들어 QueuePacket()으로 예약한다.
-// 아무도 움직이지 않아도 보내서, 클라이언트가 서버가 살아 있음을 알고 틱 번호로 보간할 수 있게 한다.
-// SC_SNAPSHOT은 길이가 바뀌는 패킷이라 header.size = SNAPSHOT_BASE_SIZE + count * sizeof(SnapshotEntry)로 맞춰서 넣는다.
-void BroadcastSnapshot(uint32_t tick)
-{
-    // TODO: 구현
-    (void)tick;
 }
