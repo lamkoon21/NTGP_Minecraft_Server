@@ -315,12 +315,11 @@ void HandleHello(int id, const char* packet)
 // HandleMove : CS_MOVE_PLAYER 처리
 // ---------------------------------------------------------------------------
 // 위치는 클라이언트가 계산한 값을 그대로 쓴다. 이동 · 충돌을 다시 판정하지 않는다.
-// 값이 유효한 숫자인지(NaN · 무한대 아님), 월드 범위 안인지, pitch가 -89 ~ 89인지만 확인해 깨진 값을 거르고
-// players[id].state에 저장, has_moved = true. 바로 중계하지 않는다.
+// 유효한 숫자와 pitch, block_kind, flags 범위 검사
+// 검사 통과 시 players[id].state에 저장하고 has_moved 설정
 // 저장한 상태는 틱마다 BroadcastSnapshot()이 보내고, 나중에 들어오는 사람의 입장 데이터(QueueJoinData)와 재접속 저장 위치에도 쓴다.
 // block_kind(0 ~ 8) · flags(0 ~ 2)도 거른다. 클라이언트는 범위 밖 값이 든 스냅샷을 받으면 연결을 끊기 때문이다.
-// y는 맨 위 칸에 서거나 F1(god mode)로 날아도 걸리지 않게 높이의 2배까지 받는다.
-// 거른 값은 로그 없이 버린다 (월드 밖으로 떨어지면 50ms마다 오므로).
+// 유효하지 않은 상태는 로그 없이 제외
 void HandleMove(int id, const char* packet)
 {
     CS_MOVE_PLAYER_PACKET move;
@@ -332,17 +331,11 @@ void HandleMove(int id, const char* packet)
         !std::isfinite(s.yaw) || !std::isfinite(s.pitch))
         return;
 
-    // 2) 월드 범위 안인지
-    if (s.x < WORLD_MIN_XZ || s.x > WORLD_MAX_XZ ||
-        s.z < WORLD_MIN_XZ || s.z > WORLD_MAX_XZ ||
-        s.y < 0.0f || s.y > WORLD_HEIGHT * 2)
-        return;
-
-    // 3) 시선 · 든 블록 · 이동 모드 범위
+    // 2) 시선, 든 블록, 이동 모드 범위 검사
     if (s.pitch < -89.0f || s.pitch > 89.0f || s.block_kind > 8 || s.flags > 2)
         return;
 
-    // 4) 저장만 한다. 다른 접속자에게는 BroadcastSnapshot()이 보낸다
+    // 3) 스냅샷 전송에 사용할 플레이어 상태 저장
     players[id].state = s;
     players[id].has_moved = true;
 }
