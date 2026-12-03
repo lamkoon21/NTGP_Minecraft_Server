@@ -159,11 +159,6 @@ void RequestDisconnect(int id)
 }
 
 
-// ===========================================================================
-// 아래는 아직 구현하지 않은 함수다. 빌드가 되도록 빈 본문만 두었다.
-// 설명은 설계서의 서버 함수 표를 따른다. 구현할 때 (void) 줄과 TODO를 지운다.
-// ===========================================================================
-
 // ---------------------------------------------------------------------------
 // QueueToAll : 게임 중인 모든 세션에 같은 패킷을 붙인다 (Logic 스레드)
 // ---------------------------------------------------------------------------
@@ -191,6 +186,7 @@ void QueueToAll(const void* packet, int except)
         QueuePacket(targets[i], packet);
 }
 
+
 // ---------------------------------------------------------------------------
 // CleanupClients : 끝난 세션을 회수한다 (Logic 스레드, 매 틱)
 // ---------------------------------------------------------------------------
@@ -201,5 +197,40 @@ void QueueToAll(const void* packet, int except)
 // 소켓을 닫는 곳은 여기 한 곳뿐이라, 새 접속이 이전 스레드나 소켓과 섞이지 않는다.
 void CleanupClients()
 {
-    // TODO: 구현
+    for (int id = 0; id < MAX_PLAYERS; ++id) {
+        Session& s = g_sessions[id];
+
+        // 1) CLOSING이고 Recv · Send가 모두 끝났으면 소켓 · 핸들을 세션 표에서 꺼낸다 (잠금 안에서는 확인과 값 옮기기만)
+        //    타임아웃 0이라 기다리지 않는다. TRUE(모두)일 때 WAIT_OBJECT_0 ~ +1이 "둘 다 끝남", 아직이면 WAIT_TIMEOUT
+        EnterCriticalSection(&g_sessionCS);
+        const SOCKET sock = s.sock;
+        const HANDLE threads[] = { s.hRecvThread, s.hSendThread };
+        const bool finished = (s.state == SessionState::CLOSING) &&
+                              (WaitForMultipleObjects(2, threads, TRUE, 0) < WAIT_OBJECT_0 + 2);
+        if (finished) {
+            s.sock = INVALID_SOCKET;
+            s.hRecvThread = nullptr;
+            s.hSendThread = nullptr;
+        }
+        LeaveCriticalSection(&g_sessionCS);
+        if (!finished)
+            continue;   // 아직 도는 중이면 다음 틱에 다시 본다
+
+        // 2) 소켓 · 스레드 핸들 닫기 : 잠금 밖에서
+        closesocket(sock);
+        CloseHandle(threads[0]);
+        CloseHandle(threads[1]);
+
+        // 3) 송신 버퍼 비우기 : sendCS는 g_sessionCS를 놓은 뒤에 잡는다
+        EnterCriticalSection(&s.sendCS);
+        s.sendBuf.clear();
+        LeaveCriticalSection(&s.sendCS);
+
+        // 4) FREE로 되돌린다. 이제 FindEmptySlot()이 이 슬롯을 새 접속에 줄 수 있다
+        EnterCriticalSection(&g_sessionCS);
+        s.state = SessionState::FREE;
+        LeaveCriticalSection(&g_sessionCS);
+
+        Log("[정리] id %d : 슬롯 비움", id);
+    }
 }
