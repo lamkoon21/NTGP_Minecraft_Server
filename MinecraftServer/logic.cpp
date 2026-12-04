@@ -11,6 +11,7 @@
 #include <map>
 #include <string>
 #include <tuple>
+#include <deque>
 
 
 // ---------------------------------------------------------------------------
@@ -37,6 +38,9 @@ struct Player {
     bool        in_game = false;    // 게임 중 확인, HandleHello()에서 켜고 HandleLeave()에서 끈다 (세션의 PLAYING과 같이 움직임)
     bool        has_moved = false;  // CS_MOVE_PLAYER를 한 번이라도 받았거나 저장 위치에서 시작했는지 (SC_ADD_PLAYER의 has_moved)
     PlayerState state;              // 마지막으로 받은 위치, 시선, 든 블록, 이동 모드
+
+    // 이 플레이어가 최근 1초 동안 승인받은 블록 변경 시각
+    std::deque<std::chrono::steady_clock::time_point> blockChangeTimes;
 };
 
 static Player players[MAX_PLAYERS];
@@ -425,9 +429,84 @@ void BroadcastSnapshot(uint32_t tick)
 // 거리 · 빈도 · 다른 플레이어와 겹치는지는 검사하지 않는다.
 // 통과하면 worldDiff에 기록하고 보낸 사람을 포함한 전원에게 SC_BLOCK_CHANGE를 예약한다 (QueueToAll(…, -1)).
 // 거부하면 기록하지 않고 아무것도 보내지 않는다. 요청한 클라이언트는 미리 바꾸지 않았으므로 되돌릴 것이 없다.
+// 블록 변경 요청의 좌표, 종류, 거리, 빈도를 검사한다.
+// 승인하면 전원에게 결과를 보내고, 거부하면 기존 변경 기록이 있는 칸만 요청자에게 돌려준다.
 void HandleBlockChange(int id, const char* packet)
 {
-    // TODO: 구현
-    (void)id;
-    (void)packet;
+    CS_BLOCK_CHANGE_PACKET request{};
+    memcpy(&request, packet, sizeof(request));
+
+    const int32_t x = request.x;
+    const int32_t y = request.y;
+    const int32_t z = request.z;
+
+    // 1. 월드 밖 좌표는 저장하거나 응답하지 않는다.
+    // WORLD_MAX_XZ는 320이므로 유효한 마지막 좌표는 319다.
+    if (x < WORLD_MIN_XZ || x >= WORLD_MAX_XZ ||
+        z < WORLD_MIN_XZ || z >= WORLD_MAX_XZ ||
+        y < 0 || y >= WORLD_HEIGHT)
+        return;
+
+    const auto pos = std::make_tuple(x, y, z);
+    Player& player = players[id];
+
+    SC_BLOCK_CHANGE_PACKET result{};
+    result.x = x;
+    result.y = y;
+    result.z = z;
+
+    // 요청자가 이미 자기 화면을 바꿨으므로 서버가 알고 있는 값을 돌려준다.
+    // find()는 변경 기록이 없는 칸을 worldDiff에 새로 만들지 않는다.
+    auto replyWithKnownBlock = [&]() {
+        const auto it = worldDiff.find(pos);
+        if (it != worldDiff.end()) {
+            result.block_type = it->second;
+            QueuePacket(id, &result);
+        }
+        };
+
+    // 2. 실제 BlockType은 AIR(0)부터 BRICK(8)까지다.
+    // 플레이어 위치를 아직 모르면 거리 검사도 할 수 없다.
+    constexpr uint8_t lastBlockType = 8;
+    if (request.block_type > lastBlockType || !player.has_moved) {
+        replyWithKnownBlock();
+        return;
+    }
+
+    // 3. 마지막으로 받은 발 위치와 시선으로 눈 위치를 계산한다.
+    // 클라이언트 카메라는 몸 중심에서 시선 방향으로 약 0.225칸 앞에 있다.
+    const PlayerState& state = player.state;
+    constexpr double degreesToRadians = 3.14159265358979323846 / 180.0;
+    const double yaw = state.yaw * degreesToRadians;
+    const double eyeX = state.x + 0.22501 * std::cos(yaw);
+    const double eyeY = state.y + (state.flags == 2 ? 1.27 : 1.62);
+    const double eyeZ = state.z + 0.22501 * std::sin(yaw);
+
+    // 정수 좌표는 블록의 시작점이므로 0.5를 더해 중심까지의 거리를 구한다.
+    const double dx = (x + 0.5) - eyeX;
+    const double dy = (y + 0.5) - eyeY;
+    const double dz = (z + 0.5) - eyeZ;
+    constexpr double maxReach = 6.0;
+    if (dx * dx + dy * dy + dz * dz > maxReach * maxReach) {
+        replyWithKnownBlock();
+        return;
+    }
+
+    // 4. 최근 1초 동안 승인한 변경만 남긴다. 파괴와 설치를 합쳐 10회까지다.
+    const auto now = std::chrono::steady_clock::now();
+    auto& times = player.blockChangeTimes;
+    while (!times.empty() && now - times.front() >= std::chrono::seconds(1))
+        times.pop_front();
+
+    constexpr size_t maxChangesPerSecond = 10;
+    if (times.size() >= maxChangesPerSecond) {
+        replyWithKnownBlock();
+        return;
+    }
+
+    // 5. 승인한 값은 좌표별로 덮어쓰고, 요청자를 포함한 전원에게 전달한다.
+    times.push_back(now);
+    worldDiff[pos] = request.block_type;
+    result.block_type = request.block_type;
+    QueueToAll(&result, -1);
 }
