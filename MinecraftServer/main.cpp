@@ -139,22 +139,18 @@ int main()
     if (g_hQuitEvent != nullptr)
         SetEvent(g_hQuitEvent);
 
-    HANDLE threads[MAX_PLAYERS * 2];
+    HANDLE threads[2];
     DWORD count = 0;
     if (hAccept != nullptr) threads[count++] = hAccept;
     if (hLogic != nullptr)  threads[count++] = hLogic;
     if (count > 0)
         WaitForMultipleObjects(count, threads, TRUE, INFINITE);
 
-    count = 0;
-    EnterCriticalSection(&g_sessionCS);
+    // Accept, Logic 종료 후 각 세션의 송수신 스레드 순차 대기
     for (const Session& s : g_sessions) {
-        if (s.hRecvThread != nullptr) threads[count++] = s.hRecvThread;
-        if (s.hSendThread != nullptr) threads[count++] = s.hSendThread;
+        if (s.hRecvThread != nullptr) WaitForSingleObject(s.hRecvThread, INFINITE);
+        if (s.hSendThread != nullptr) WaitForSingleObject(s.hSendThread, INFINITE);
     }
-    LeaveCriticalSection(&g_sessionCS);
-    if (count > 0)
-        WaitForMultipleObjects(count, threads, TRUE, INFINITE);
 
     // 8) 정리 : 남은 스레드가 없으므로 잠금 없이 닫는다
     //    CleanupClients()가 아직 회수하지 못한 세션도 여기서 닫는다

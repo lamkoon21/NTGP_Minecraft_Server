@@ -28,11 +28,15 @@
 #ifndef SESSION_H
 #define SESSION_H
 
-#include "protocol.h"       // MAX_PLAYERS, winsock2.h (SOCKET · HANDLE · CRITICAL_SECTION)
+#include "protocol.h"       // INVALID_PLAYER_ID, winsock2.h (SOCKET · HANDLE · CRITICAL_SECTION)
 #include <ws2tcpip.h>       // INET_ADDRSTRLEN
 #include <atomic>
 #include <cstdint>
 #include <vector>
+
+// 서버 최대 접속 정원 (ID 0 ~ MAX_PLAYERS - 1, 255는 INVALID_PLAYER_ID)
+constexpr int MAX_PLAYERS = 3;
+static_assert(MAX_PLAYERS >= 1 && MAX_PLAYERS <= INVALID_PLAYER_ID, "MAX_PLAYERS must be between 1 and 255");
 
 
 // ---------------------------------------------------------------------------

@@ -404,12 +404,19 @@ void BroadcastSnapshot(uint32_t tick)
         if (!players[to].in_game)
             continue;
 
-        // 1) 받는 사람을 뺀 다른 플레이어의 상태 묶기 (최대 MAX_PLAYERS - 1명)
+        // 1) 받는 사람을 뺀 다른 플레이어 상태를 패킷당 최대 인원 단위로 분할 전송
         SC_SNAPSHOT_PACKET snapshot;
         snapshot.tick = tick;
         for (int i = 0; i < MAX_PLAYERS; ++i) {
             if (i == to || !players[i].in_game || !players[i].has_moved)
                 continue;
+
+            if (snapshot.count == MAX_SNAPSHOT_PLAYERS) {
+                snapshot.header.size = static_cast<uint16_t>(SNAPSHOT_BASE_SIZE + snapshot.count * sizeof(SnapshotEntry));
+                QueuePacket(to, &snapshot);
+                snapshot = SC_SNAPSHOT_PACKET{};
+                snapshot.tick = tick;
+            }
 
             SnapshotEntry& entry = snapshot.players[snapshot.count++];
             entry.id = static_cast<uint8_t>(i);
