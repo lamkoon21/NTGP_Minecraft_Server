@@ -289,6 +289,7 @@ void HandleHello(int id, const char* packet)
         player.state.x = saved->second.x;
         player.state.y = saved->second.y;
         player.state.z = saved->second.z;
+        player.state.yaw = -90.0f;
         player.has_moved = true;
     }
 
@@ -329,17 +330,23 @@ void HandleMove(int id, const char* packet)
     memcpy(&move, packet, sizeof(move));
     const PlayerState& s = move.state;
 
-    // 1) 유효한 숫자인지
+    // 1) 유효한 숫자와 허용 좌표 범위 검사
+    constexpr float MAX_COORD_XZ = 1000.0f;
+    constexpr float MIN_COORD_Y = -200.0f;
+    constexpr float MAX_COORD_Y = 1000.0f;
     if (!std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.z) ||
-        !std::isfinite(s.yaw) || !std::isfinite(s.pitch))
+        !std::isfinite(s.yaw) || !std::isfinite(s.pitch) ||
+        std::abs(s.x) > MAX_COORD_XZ || std::abs(s.z) > MAX_COORD_XZ ||
+        s.y < MIN_COORD_Y || s.y > MAX_COORD_Y)
         return;
 
     // 2) 시선, 든 블록, 이동 모드 범위 검사
     if (s.pitch < -89.0f || s.pitch > 89.0f || s.block_kind > 8 || s.flags > 2)
         return;
 
-    // 3) 스냅샷 전송에 사용할 플레이어 상태 저장
+    // 3) yaw 정규화 후 스냅샷 전송에 사용할 플레이어 상태 저장
     players[id].state = s;
+    players[id].state.yaw = std::remainder(s.yaw, 360.0f);
     players[id].has_moved = true;
 }
 
