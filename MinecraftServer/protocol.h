@@ -57,13 +57,11 @@
 // 공통 상수
 // ---------------------------------------------------------------------------
 constexpr uint16_t SERVER_PORT = 9000;  // 서버가 listen하는 포트
-constexpr int MAX_PLAYERS = 3;          // 최대 플레이어 정원. 서버의 세션 표 g_sessions[MAX_PLAYERS], 플레이어 id는 0 ~ 2
-constexpr int MAX_PACKET_SIZE = 64;     // 패킷 하나의 최대 바이트 수. 가장 큰 SC_SNAPSHOT(54바이트)보다 넉넉하게 잡았다.
-                                        // ExtractPacket이 꺼낸 패킷을 담는 배열의 크기이고,
-                                        // 헤더의 size가 이보다 크면 깨진 데이터로 본다.
+constexpr uint8_t INVALID_PLAYER_ID = 255; // 유효하지 않은 플레이어 ID 구분값
+constexpr int MAX_PACKET_SIZE = 512;    // 패킷 하나의 최대 바이트 수, 초과 시 깨진 데이터로 판단
 
 // 공통 상수 추가 - 11/20 
-constexpr uint16_t PROTOCOL_VERSION = 3; // 통신 규약 버전 (서로 같은 패킷 형식을 사용하는 지 확인 용)
+constexpr uint16_t PROTOCOL_VERSION = 5; // 통신 규약 버전 (서로 같은 패킷 형식을 사용하는 지 확인 용)
                                          // 패킷 형식을 바꾸면 올린다. 11/27 : 3 (SC_JOIN_OK에 재접속 저장 위치 추가)
 constexpr uint8_t SERVER_TICK_RATE = 20;  // 서버의 초당 갱신 횟수 (초당 20번 처리하는 기본 값)
 constexpr int SERVER_TICK_MS = 1000 / SERVER_TICK_RATE; // 50ms (서버 타이머 실행 값)
@@ -88,6 +86,7 @@ enum PacketType : uint8_t {
     SC_JOIN_REJECT = 9,
     SC_SNAPSHOT = 10,
     CS_PING = 11,
+    SC_BLOCK_ACK = 12,
 
 };
 
@@ -126,6 +125,7 @@ struct PlayerState {
                                          // BlockType 값이 아니라 Character::blocks[] 배열의 인덱스다.
     // 11/20 추가
     uint8_t flags = 0;      // 이동 모드: 0=걷기, 1=달리기, 2=웅크리기
+    uint8_t swing_seq = 0;  // 팔 휘두르기 시작 번호
 };
 
 // ----- 클라이언트 -> 서버 -----
@@ -147,6 +147,7 @@ struct CS_BLOCK_CHANGE_PACKET {
     uint8_t block_type = 0;       // 바뀐 뒤의 BlockType 값 (blocktype.h). 부순 것은 AIR(0)
                                   // 놓은 것은 blocks[block_kind]다. 칸 번호 block_kind를 그대로 넣으면 안 된다
                                   // (칸 순서와 BlockType 순서가 다름).
+    uint32_t seq = 0;             // 블록 변경 요청 순서 식별용 번호
 };
 
 
@@ -192,6 +193,9 @@ struct SnapshotEntry {
 // 헤더 3 + 서버 틱 4 + 인원수 1 = 8바이트
 constexpr uint16_t SNAPSHOT_BASE_SIZE =
 sizeof(PacketHeader) + sizeof(uint32_t) + sizeof(uint8_t);
+// MAX_PACKET_SIZE 안에서 스냅샷 1개에 담을 수 있는 최대 인원 수
+constexpr int MAX_SNAPSHOT_PLAYERS =
+(MAX_PACKET_SIZE - SNAPSHOT_BASE_SIZE) / static_cast<int>(sizeof(SnapshotEntry));
 
 // SC_SNAPSHOT: 서버가 한 틱의 다른 플레이어 상태를 묶어 보낸다 (BroadcastSnapshot).
 // 길이가 바뀌는 패킷이다. header.size = SNAPSHOT_BASE_SIZE + count * sizeof(SnapshotEntry)
@@ -204,8 +208,8 @@ struct SC_SNAPSHOT_PACKET {
     uint32_t tick = 0; // 서버 틱 번호
     uint8_t count = 0; // 아래 배열에 담긴 유효한 플레이어 수
 
-    // 받는 사람 자신을 제외하므로 최대 2명
-    SnapshotEntry players[MAX_PLAYERS - 1]{};
+    // 패킷 하나에 담는 플레이어 상태 배열
+    SnapshotEntry players[MAX_SNAPSHOT_PLAYERS]{};
 };
 
 // SC_REMOVE_PLAYER (4바이트) : 누가 나갔다. 남은 접속자에게 보낸다 (HandleLeave).
@@ -258,6 +262,16 @@ struct CS_PING_PACKET {
     };
 };
 
+// 요청한 클라이언트에 전달하는 블록 변경 요청 처리 완료 알림
+struct SC_BLOCK_ACK_PACKET {
+    PacketHeader header = {
+        sizeof(SC_BLOCK_ACK_PACKET),
+        SC_BLOCK_ACK
+    };
+
+    uint32_t seq = 0; // 처리를 마친 요청 번호
+};
+
 #pragma pack(pop)
 // 여기서부터 다시 패딩 적용
 
@@ -267,23 +281,25 @@ struct CS_PING_PACKET {
 // 새 패킷을 추가하면 여기에도 한 줄 추가한다.
 // 11/20 바이트 변경
 static_assert(sizeof(PacketHeader) == 3, "PacketHeader must be 3 bytes");
-static_assert(sizeof(PlayerState) == 22, "PlayerState must be 22 bytes");
-static_assert(sizeof(CS_MOVE_PLAYER_PACKET) == 25, "CS_MOVE_PLAYER_PACKET must be 25 bytes");
-static_assert(sizeof(CS_BLOCK_CHANGE_PACKET) == 16, "CS_BLOCK_CHANGE_PACKET must be 16 bytes");
+static_assert(sizeof(PlayerState) == 23, "PlayerState must be 23 bytes");
+static_assert(sizeof(CS_MOVE_PLAYER_PACKET) == 26, "CS_MOVE_PLAYER_PACKET must be 26 bytes");
+static_assert(sizeof(CS_BLOCK_CHANGE_PACKET) == 20, "CS_BLOCK_CHANGE_PACKET must be 20 bytes");
 static_assert(sizeof(SC_JOIN_OK_PACKET) == 26, "SC_JOIN_OK_PACKET must be 26 bytes");
-static_assert(sizeof(SC_ADD_PLAYER_PACKET) == 27, "SC_ADD_PLAYER_PACKET must be 27 bytes");
+static_assert(sizeof(SC_ADD_PLAYER_PACKET) == 28, "SC_ADD_PLAYER_PACKET must be 28 bytes");
 static_assert(sizeof(SC_REMOVE_PLAYER_PACKET) == 4, "SC_REMOVE_PLAYER_PACKET must be 4 bytes");
 static_assert(sizeof(SC_BLOCK_CHANGE_PACKET) == 16, "SC_BLOCK_CHANGE_PACKET must be 16 bytes");
 static_assert(sizeof(SC_ADD_PLAYER_PACKET) <= MAX_PACKET_SIZE, "every packet must fit in MAX_PACKET_SIZE");
 // 11/20 추가
 static_assert(sizeof(CS_HELLO_PACKET) == 5, "CS_HELLO_PACKET must be 5 bytes");
 static_assert(sizeof(SC_JOIN_REJECT_PACKET) == 4, "SC_JOIN_REJECT_PACKET must be 4 bytes");
-static_assert(sizeof(SnapshotEntry) == 23, "SnapshotEntry must be 23 bytes");
+static_assert(sizeof(SnapshotEntry) == 24, "SnapshotEntry must be 24 bytes");
 static_assert(SNAPSHOT_BASE_SIZE == 8, "Snapshot base size must be 8 bytes");
-static_assert(sizeof(SC_SNAPSHOT_PACKET) == SNAPSHOT_BASE_SIZE + sizeof(SnapshotEntry) * (MAX_PLAYERS - 1),
+static_assert(MAX_SNAPSHOT_PLAYERS >= 1 && MAX_SNAPSHOT_PLAYERS <= 255, "MAX_SNAPSHOT_PLAYERS out of range");
+static_assert(sizeof(SC_SNAPSHOT_PACKET) == SNAPSHOT_BASE_SIZE + sizeof(SnapshotEntry) * MAX_SNAPSHOT_PLAYERS,
 "SC_SNAPSHOT_PACKET size mismatch");
 static_assert(sizeof(SC_SNAPSHOT_PACKET) <= MAX_PACKET_SIZE, "SC_SNAPSHOT_PACKET exceeds MAX_PACKET_SIZE");
 static_assert(sizeof(CS_PING_PACKET) == 3, "CS_PING_PACKET must be 3 bytes");
+static_assert(sizeof(SC_BLOCK_ACK_PACKET) == 7, "SC_BLOCK_ACK_PACKET must be 7 bytes");
 
 
 // ---------------------------------------------------------------------------

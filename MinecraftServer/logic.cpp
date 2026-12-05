@@ -39,7 +39,6 @@ struct Player {
     bool        has_moved = false;  // CS_MOVE_PLAYER를 한 번이라도 받았거나 저장 위치에서 시작했는지 (SC_ADD_PLAYER의 has_moved)
     PlayerState state;              // 마지막으로 받은 위치, 시선, 든 블록, 이동 모드
 
-    // 이 플레이어가 최근 1초 동안 승인받은 블록 변경 시각
     std::deque<std::chrono::steady_clock::time_point> blockChangeTimes;
 };
 
@@ -290,6 +289,7 @@ void HandleHello(int id, const char* packet)
         player.state.x = saved->second.x;
         player.state.y = saved->second.y;
         player.state.z = saved->second.z;
+        player.state.yaw = -90.0f;
         player.has_moved = true;
     }
 
@@ -330,17 +330,23 @@ void HandleMove(int id, const char* packet)
     memcpy(&move, packet, sizeof(move));
     const PlayerState& s = move.state;
 
-    // 1) 유효한 숫자인지
+    // 1) 유효한 숫자와 허용 좌표 범위 검사
+    constexpr float MAX_COORD_XZ = 10000.0f;
+    constexpr float MIN_COORD_Y = -200.0f;
+    constexpr float MAX_COORD_Y = 10000.0f;
     if (!std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.z) ||
-        !std::isfinite(s.yaw) || !std::isfinite(s.pitch))
+        !std::isfinite(s.yaw) || !std::isfinite(s.pitch) ||
+        std::abs(s.x) > MAX_COORD_XZ || std::abs(s.z) > MAX_COORD_XZ ||
+        s.y < MIN_COORD_Y || s.y > MAX_COORD_Y)
         return;
 
     // 2) 시선, 든 블록, 이동 모드 범위 검사
     if (s.pitch < -89.0f || s.pitch > 89.0f || s.block_kind > 8 || s.flags > 2)
         return;
 
-    // 3) 스냅샷 전송에 사용할 플레이어 상태 저장
+    // 3) yaw 정규화 후 스냅샷 전송에 사용할 플레이어 상태 저장
     players[id].state = s;
+    players[id].state.yaw = std::remainder(s.yaw, 360.0f);
     players[id].has_moved = true;
 }
 
@@ -398,12 +404,19 @@ void BroadcastSnapshot(uint32_t tick)
         if (!players[to].in_game)
             continue;
 
-        // 1) 받는 사람을 뺀 다른 플레이어의 상태 묶기 (최대 MAX_PLAYERS - 1명)
+        // 1) 받는 사람을 뺀 다른 플레이어 상태를 패킷당 최대 인원 단위로 분할 전송
         SC_SNAPSHOT_PACKET snapshot;
         snapshot.tick = tick;
         for (int i = 0; i < MAX_PLAYERS; ++i) {
             if (i == to || !players[i].in_game || !players[i].has_moved)
                 continue;
+
+            if (snapshot.count == MAX_SNAPSHOT_PLAYERS) {
+                snapshot.header.size = static_cast<uint16_t>(SNAPSHOT_BASE_SIZE + snapshot.count * sizeof(SnapshotEntry));
+                QueuePacket(to, &snapshot);
+                snapshot = SC_SNAPSHOT_PACKET{};
+                snapshot.tick = tick;
+            }
 
             SnapshotEntry& entry = snapshot.players[snapshot.count++];
             entry.id = static_cast<uint8_t>(i);
@@ -417,64 +430,38 @@ void BroadcastSnapshot(uint32_t tick)
 }
 
 
-// ===========================================================================
-// 아래는 아직 구현하지 않은 함수다. 빌드가 되도록 빈 본문만 두었다.
-// 설명은 설계서의 서버 함수 표를 따른다. 구현할 때 (void) 줄과 TODO를 지운다.
-// ===========================================================================
-
 // ---------------------------------------------------------------------------
 // HandleBlockChange : CS_BLOCK_CHANGE 처리
 // ---------------------------------------------------------------------------
-// 좌표가 월드 안(청크 -19 ~ 19, 높이 0 ~ 127)인지와 블록 종류가 맞는지 두 가지만 검사한다.
-// 거리 · 빈도 · 다른 플레이어와 겹치는지는 검사하지 않는다.
-// 통과하면 worldDiff에 기록하고 보낸 사람을 포함한 전원에게 SC_BLOCK_CHANGE를 예약한다 (QueueToAll(…, -1)).
-// 거부하면 기록하지 않고 아무것도 보내지 않는다. 요청한 클라이언트는 미리 바꾸지 않았으므로 되돌릴 것이 없다.
-// 블록 변경 요청의 좌표, 종류, 거리, 빈도를 검사한다.
-// 승인하면 전원에게 결과를 보내고, 거부하면 기존 변경 기록이 있는 칸만 요청자에게 돌려준다.
 void HandleBlockChange(int id, const char* packet)
 {
     CS_BLOCK_CHANGE_PACKET request{};
     memcpy(&request, packet, sizeof(request));
 
+    // 거절된 요청도 클라이언트 보정을 위해 완료 알림 전송
+    SC_BLOCK_ACK_PACKET ack{};
+    ack.seq = request.seq;
+
     const int32_t x = request.x;
     const int32_t y = request.y;
     const int32_t z = request.z;
 
-    // 1. 월드 밖 좌표는 저장하거나 응답하지 않는다.
-    // WORLD_MAX_XZ는 320이므로 유효한 마지막 좌표는 319다.
     if (x < WORLD_MIN_XZ || x >= WORLD_MAX_XZ ||
         z < WORLD_MIN_XZ || z >= WORLD_MAX_XZ ||
-        y < 0 || y >= WORLD_HEIGHT)
+        y < 0 || y >= WORLD_HEIGHT) {
+        QueuePacket(id, &ack);
         return;
+    }
 
     const auto pos = std::make_tuple(x, y, z);
     Player& player = players[id];
 
-    SC_BLOCK_CHANGE_PACKET result{};
-    result.x = x;
-    result.y = y;
-    result.z = z;
-
-    // 요청자가 이미 자기 화면을 바꿨으므로 서버가 알고 있는 값을 돌려준다.
-    // find()는 변경 기록이 없는 칸을 worldDiff에 새로 만들지 않는다.
-    auto replyWithKnownBlock = [&]() {
-        const auto it = worldDiff.find(pos);
-        if (it != worldDiff.end()) {
-            result.block_type = it->second;
-            QueuePacket(id, &result);
-        }
-        };
-
-    // 2. 실제 BlockType은 AIR(0)부터 BRICK(8)까지다.
-    // 플레이어 위치를 아직 모르면 거리 검사도 할 수 없다.
     constexpr uint8_t lastBlockType = 8;
     if (request.block_type > lastBlockType || !player.has_moved) {
-        replyWithKnownBlock();
+        QueuePacket(id, &ack);
         return;
     }
 
-    // 3. 마지막으로 받은 발 위치와 시선으로 눈 위치를 계산한다.
-    // 클라이언트 카메라는 몸 중심에서 시선 방향으로 약 0.225칸 앞에 있다.
     const PlayerState& state = player.state;
     constexpr double degreesToRadians = 3.14159265358979323846 / 180.0;
     const double yaw = state.yaw * degreesToRadians;
@@ -482,17 +469,40 @@ void HandleBlockChange(int id, const char* packet)
     const double eyeY = state.y + (state.flags == 2 ? 1.27 : 1.62);
     const double eyeZ = state.z + 0.22501 * std::sin(yaw);
 
-    // 정수 좌표는 블록의 시작점이므로 0.5를 더해 중심까지의 거리를 구한다.
     const double dx = (x + 0.5) - eyeX;
     const double dy = (y + 0.5) - eyeY;
     const double dz = (z + 0.5) - eyeZ;
     constexpr double maxReach = 6.0;
     if (dx * dx + dy * dy + dz * dz > maxReach * maxReach) {
-        replyWithKnownBlock();
+        QueuePacket(id, &ack);
         return;
     }
 
-    // 4. 최근 1초 동안 승인한 변경만 남긴다. 파괴와 설치를 합쳐 10회까지다.
+    // 블록 설치 시 게임 중인 플레이어 충돌 박스와 겹치는지 검사
+    if (request.block_type != 0) {
+        constexpr float playerHalfWidth = 0.27f;
+        const float blockMinX = static_cast<float>(x);
+        const float blockMinY = static_cast<float>(y);
+        const float blockMinZ = static_cast<float>(z);
+        const float blockMaxX = blockMinX + 1.0f;
+        const float blockMaxY = blockMinY + 1.0f;
+        const float blockMaxZ = blockMinZ + 1.0f;
+
+        for (int i = 0; i < MAX_PLAYERS; ++i) {
+            if (!players[i].in_game || !players[i].has_moved)
+                continue;
+            const PlayerState& target = players[i].state;
+            const float targetHeight = (target.flags == 2) ? 1.5f : 1.8f;
+            if (blockMinX < target.x + playerHalfWidth && blockMaxX > target.x - playerHalfWidth &&
+                blockMinY < target.y + targetHeight && blockMaxY > target.y &&
+                blockMinZ < target.z + playerHalfWidth && blockMaxZ > target.z - playerHalfWidth) {
+                QueuePacket(id, &ack);
+                return;
+            }
+        }
+    }
+
+    // 플레이어별 최근 1초 동안 승인한 블록 변경 횟수 제한
     const auto now = std::chrono::steady_clock::now();
     auto& times = player.blockChangeTimes;
     while (!times.empty() && now - times.front() >= std::chrono::seconds(1))
@@ -500,13 +510,19 @@ void HandleBlockChange(int id, const char* packet)
 
     constexpr size_t maxChangesPerSecond = 10;
     if (times.size() >= maxChangesPerSecond) {
-        replyWithKnownBlock();
+        QueuePacket(id, &ack);
         return;
     }
 
-    // 5. 승인한 값은 좌표별로 덮어쓰고, 요청자를 포함한 전원에게 전달한다.
+    // 승인한 변경을 기록하고 전원에게 전달한 뒤 요청자에게 완료 알림 전송
     times.push_back(now);
     worldDiff[pos] = request.block_type;
+
+    SC_BLOCK_CHANGE_PACKET result{};
+    result.x = x;
+    result.y = y;
+    result.z = z;
     result.block_type = request.block_type;
     QueueToAll(&result, -1);
+    QueuePacket(id, &ack);
 }
