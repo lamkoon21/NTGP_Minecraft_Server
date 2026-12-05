@@ -331,9 +331,9 @@ void HandleMove(int id, const char* packet)
     const PlayerState& s = move.state;
 
     // 1) 유효한 숫자와 허용 좌표 범위 검사
-    constexpr float MAX_COORD_XZ = 1000.0f;
+    constexpr float MAX_COORD_XZ = 10000.0f;
     constexpr float MIN_COORD_Y = -200.0f;
-    constexpr float MAX_COORD_Y = 1000.0f;
+    constexpr float MAX_COORD_Y = 10000.0f;
     if (!std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.z) ||
         !std::isfinite(s.yaw) || !std::isfinite(s.pitch) ||
         std::abs(s.x) > MAX_COORD_XZ || std::abs(s.z) > MAX_COORD_XZ ||
@@ -476,6 +476,30 @@ void HandleBlockChange(int id, const char* packet)
     if (dx * dx + dy * dy + dz * dz > maxReach * maxReach) {
         QueuePacket(id, &ack);
         return;
+    }
+
+    // 블록 설치 시 게임 중인 플레이어 충돌 박스와 겹치는지 검사
+    if (request.block_type != 0) {
+        constexpr float playerHalfWidth = 0.27f;
+        const float blockMinX = static_cast<float>(x);
+        const float blockMinY = static_cast<float>(y);
+        const float blockMinZ = static_cast<float>(z);
+        const float blockMaxX = blockMinX + 1.0f;
+        const float blockMaxY = blockMinY + 1.0f;
+        const float blockMaxZ = blockMinZ + 1.0f;
+
+        for (int i = 0; i < MAX_PLAYERS; ++i) {
+            if (!players[i].in_game || !players[i].has_moved)
+                continue;
+            const PlayerState& target = players[i].state;
+            const float targetHeight = (target.flags == 2) ? 1.5f : 1.8f;
+            if (blockMinX < target.x + playerHalfWidth && blockMaxX > target.x - playerHalfWidth &&
+                blockMinY < target.y + targetHeight && blockMaxY > target.y &&
+                blockMinZ < target.z + playerHalfWidth && blockMaxZ > target.z - playerHalfWidth) {
+                QueuePacket(id, &ack);
+                return;
+            }
+        }
     }
 
     // 플레이어별 최근 1초 동안 승인한 블록 변경 횟수 제한

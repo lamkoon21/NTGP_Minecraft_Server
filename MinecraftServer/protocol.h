@@ -125,6 +125,7 @@ struct PlayerState {
                                          // BlockType 값이 아니라 Character::blocks[] 배열의 인덱스다.
     // 11/20 추가
     uint8_t flags = 0;      // 이동 모드: 0=걷기, 1=달리기, 2=웅크리기
+    uint8_t swing_seq = 0;  // 팔 휘두르기 시작 번호
 };
 
 // ----- 클라이언트 -> 서버 -----
@@ -280,18 +281,18 @@ struct SC_BLOCK_ACK_PACKET {
 // 새 패킷을 추가하면 여기에도 한 줄 추가한다.
 // 11/20 바이트 변경
 static_assert(sizeof(PacketHeader) == 3, "PacketHeader must be 3 bytes");
-static_assert(sizeof(PlayerState) == 22, "PlayerState must be 22 bytes");
-static_assert(sizeof(CS_MOVE_PLAYER_PACKET) == 25, "CS_MOVE_PLAYER_PACKET must be 25 bytes");
+static_assert(sizeof(PlayerState) == 23, "PlayerState must be 23 bytes");
+static_assert(sizeof(CS_MOVE_PLAYER_PACKET) == 26, "CS_MOVE_PLAYER_PACKET must be 26 bytes");
 static_assert(sizeof(CS_BLOCK_CHANGE_PACKET) == 20, "CS_BLOCK_CHANGE_PACKET must be 20 bytes");
 static_assert(sizeof(SC_JOIN_OK_PACKET) == 26, "SC_JOIN_OK_PACKET must be 26 bytes");
-static_assert(sizeof(SC_ADD_PLAYER_PACKET) == 27, "SC_ADD_PLAYER_PACKET must be 27 bytes");
+static_assert(sizeof(SC_ADD_PLAYER_PACKET) == 28, "SC_ADD_PLAYER_PACKET must be 28 bytes");
 static_assert(sizeof(SC_REMOVE_PLAYER_PACKET) == 4, "SC_REMOVE_PLAYER_PACKET must be 4 bytes");
 static_assert(sizeof(SC_BLOCK_CHANGE_PACKET) == 16, "SC_BLOCK_CHANGE_PACKET must be 16 bytes");
 static_assert(sizeof(SC_ADD_PLAYER_PACKET) <= MAX_PACKET_SIZE, "every packet must fit in MAX_PACKET_SIZE");
 // 11/20 추가
 static_assert(sizeof(CS_HELLO_PACKET) == 5, "CS_HELLO_PACKET must be 5 bytes");
 static_assert(sizeof(SC_JOIN_REJECT_PACKET) == 4, "SC_JOIN_REJECT_PACKET must be 4 bytes");
-static_assert(sizeof(SnapshotEntry) == 23, "SnapshotEntry must be 23 bytes");
+static_assert(sizeof(SnapshotEntry) == 24, "SnapshotEntry must be 24 bytes");
 static_assert(SNAPSHOT_BASE_SIZE == 8, "Snapshot base size must be 8 bytes");
 static_assert(MAX_SNAPSHOT_PLAYERS >= 1 && MAX_SNAPSHOT_PLAYERS <= 255, "MAX_SNAPSHOT_PLAYERS out of range");
 static_assert(sizeof(SC_SNAPSHOT_PACKET) == SNAPSHOT_BASE_SIZE + sizeof(SnapshotEntry) * MAX_SNAPSHOT_PLAYERS,
