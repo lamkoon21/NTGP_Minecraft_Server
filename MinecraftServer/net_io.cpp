@@ -124,7 +124,8 @@ void RejectConnection(SOCKET sock, uint8_t reason)
     //    거절을 읽은 클라이언트가 닫으면 recv()가 0을 돌려준다.
     const ULONGLONG deadline = GetTickCount64() + 1000;
     char discard[64];
-    while (GetTickCount64() < deadline) {
+    while (GetTickCount64() < deadline &&
+           WaitForSingleObject(g_hQuitEvent, 0) == WAIT_TIMEOUT) {
         fd_set readset;
         FD_ZERO(&readset);
         FD_SET(sock, &readset);
@@ -215,8 +216,15 @@ DWORD WINAPI RecvThread(LPVOID arg)
     char buf[4096];
     int len = 0;
     bool receiving = true;
+    // 접속 후 10초 내 CS_HELLO 수신 여부 확인 및 비정상 패킷 즉시 차단
+    constexpr ULONGLONG JOIN_HELLO_TIMEOUT_MS = 10000;
+    bool gotHello = false;
+    const ULONGLONG helloDeadline = GetTickCount64() + JOIN_HELLO_TIMEOUT_MS;
     while (receiving && !s.closing.load() &&
            WaitForSingleObject(g_hQuitEvent, 0) == WAIT_TIMEOUT) {
+        if (!gotHello && GetTickCount64() >= helloDeadline)
+            break;
+
         fd_set readset;
         FD_ZERO(&readset);
         FD_SET(sock, &readset);
@@ -247,8 +255,22 @@ DWORD WINAPI RecvThread(LPVOID arg)
 
             PacketHeader header;
             memcpy(&header, packet, sizeof(header));
-            if (header.type == CS_PING && header.size == sizeof(CS_PING_PACKET))
+            // 입장 전에는 CS_HELLO만 허용하고 입장 후에는 정의된 CS 패킷만 허용
+            if (!gotHello) {
+                if (header.type != CS_HELLO || header.size != sizeof(CS_HELLO_PACKET)) {
+                    receiving = false;
+                    break;
+                }
+                gotHello = true;
+            }
+            else if (header.type == CS_PING && header.size == sizeof(CS_PING_PACKET)) {
                 continue;
+            }
+            else if ((header.type != CS_MOVE_PLAYER || header.size != sizeof(CS_MOVE_PLAYER_PACKET)) &&
+                     (header.type != CS_BLOCK_CHANGE || header.size != sizeof(CS_BLOCK_CHANGE_PACKET))) {
+                receiving = false;
+                break;
+            }
             PushInput(id, gen, InputKind::PACKET, packet);
         }
     }
